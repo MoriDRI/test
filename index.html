@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ВОЛНОРЕЗ — кооперативный шутер</title>
+<meta name="description" content="Кооперативный 2D-шутер с видом сверху и бесконечными волнами. Играй с друзьями прямо в браузере.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230b1020'/%3E%3Cpath d='M10 40 L22 20 L32 36 L42 20 L54 40' fill='none' stroke='%235b86ff' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='48' r='5' fill='%23ff4d6d'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud" class="hidden"></div>
+<div id="screen"></div>
+<div id="overlay" class="hidden"></div>
+<div id="toasts"></div>
+<noscript><p style="color:#fff;padding:40px">Для игры нужен JavaScript.</p></noscript>
+<script src="vendor/peerjs.min.js"></script>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
