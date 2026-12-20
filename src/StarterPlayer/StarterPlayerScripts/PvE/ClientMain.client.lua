@@ -69,6 +69,9 @@ player.CameraMode = Enum.CameraMode.LockFirstPerson
 local state = BoltMachine.new(cfg)
 local viewModel = ViewModel.new()
 local hud = Hud.new()
+hud:setVersion(Config.Version)
+print("[PvE] клиент v" .. Config.Version .. " запущен")
+
 local impacts = Impacts.new(10)
 
 local command = Net.command()
@@ -253,8 +256,39 @@ end
 
 -- ---------------------------------------------------------------------------
 -- Единственный RenderStepped
+--
+-- Каждый участок кадра защищён отдельно (pcall). Причина: раньше одна ошибка
+-- в жесте убивала весь кадр — винтовка замирала, камера оставалась замороженной
+-- и после нескольких кадров клиент вообще перестал реагировать на ввод.
+-- Теперь ошибка в одном участке не мешает остальным, а цикл не останавливается.
 -- ---------------------------------------------------------------------------
-local frameErrors = 0
+local warnedScopes = {}
+
+local function reportError(scope, err)
+	if warnedScopes[scope] then
+		return
+	end
+	warnedScopes[scope] = true
+	warn("[PvE] Ошибка в " .. scope .. ": " .. tostring(err))
+	hud:notify("Ошибка клиента — подробности в Output")
+end
+
+-- Жест: отдельно, потому что он трогает камеру и обязан вернуть её назад.
+local function updateGesture()
+	camera.CFrame = frozenCameraCFrame
+	local mouseDelta = UserInputService:GetMouseDelta() -- Vector2
+	local event = BoltMachine.feed(state, mouseDelta.Y, cfg)
+	if event then
+		onPhaseAdvanced(event)
+	end
+end
+
+-- Отрисовка: винтовка, гильзы, попадания, HUD.
+local function updateVisuals(dt)
+	viewModel:update(camera, state, cfg, dt, grabbing)
+	impacts:update(dt)
+	hud:update(state, cfg, grabbing, shots, hits, dt)
+end
 
 local function updateFrame(dt)
 	camera = workspace.CurrentCamera
@@ -263,50 +297,39 @@ local function updateFrame(dt)
 	end
 
 	-- Таймеры (пауза между фазами, смена магазина).
-	local timerEvent = BoltMachine.tick(state, dt, cfg)
-	if timerEvent == BoltMachine.Event.Reloaded then
-		hud:notify("Магазин сменён")
+	local timerOk, timerEvent = pcall(BoltMachine.tick, state, dt, cfg)
+	if timerOk then
+		if timerEvent == BoltMachine.Event.Reloaded then
+			hud:notify("Магазин сменён")
+		end
+	else
+		reportError("таймерах", timerEvent)
 	end
 
 	if state.reloading and grabbing then
 		endGrab()
 	end
 
-	-- Жест мышью: читаем смещение и «тянем» затвор.
 	if grabbing then
-		camera.CFrame = frozenCameraCFrame
-		local _, dy = UserInputService:GetMouseDelta()
-		local event = BoltMachine.feed(state, dy, cfg)
-		if event then
-			onPhaseAdvanced(event)
+		local gestureOk, gestureErr = pcall(updateGesture)
+		if not gestureOk then
+			reportError("жесте затвора", gestureErr)
+			endGrab()
 		end
 	end
 
-	viewModel:update(camera, state, cfg, dt, grabbing)
-	impacts:update(dt)
-	hud:update(state, cfg, grabbing, shots, hits, dt)
+	local visualsOk, visualsErr = pcall(updateVisuals, dt)
+	if not visualsOk then
+		reportError("отрисовке", visualsErr)
+	end
 end
 
--- Предохранитель: если во время жеста что-то упадёт, камера не должна
--- остаться замороженной навсегда. Отпускаем захват и сообщаем об ошибке.
-local frameConnection
-
-frameConnection = RunService.RenderStepped:Connect(function(dt)
+RunService.RenderStepped:Connect(function(dt)
 	local ok, err = pcall(updateFrame, dt)
-	if ok then
-		return
-	end
-
-	frameErrors = frameErrors + 1
-	if grabbing then
-		endGrab()
-	end
-	if frameErrors == 1 then
-		warn("[PvE] Ошибка в клиентском цикле: " .. tostring(err))
-		hud:notify("Ошибка клиента — подробности в Output")
-	end
-	if frameErrors >= 5 then
-		frameConnection:Disconnect()
-		hud:notify("Клиентский цикл остановлен: смотри Output (F9)")
+	if not ok then
+		reportError("кадре", err)
+		if grabbing then
+			endGrab()
+		end
 	end
 end)

@@ -122,6 +122,12 @@ end
 -- Возвращает событие (см. BoltMachine.Event) или nil.
 -- ---------------------------------------------------------------------------
 function BoltMachine.feed(state, dy, cfg)
+	-- Защита от ошибки вызывающего кода: сюда обязано приходить число
+	-- (смещение мыши по вертикали в пикселях). Лучше пропустить кадр, чем упасть.
+	if type(dy) ~= "number" then
+		return nil
+	end
+
 	if state.reloading or state.lockout > 0 then
 		return nil
 	end

@@ -54,6 +54,8 @@ local BoltCfg = Config.Bolt
 
 Net.setup()
 
+print("[PvE] сервер v" .. Config.Version .. " запущен")
+
 local command = Net.command()
 local eventRemote = Net.event()
 

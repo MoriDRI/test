@@ -146,6 +146,17 @@ test("пауза после фазы не даёт проскочить две �
 	eq(state.phase, 1, "фаза не изменилась")
 end)
 
+test("регрессия: feed с нечислом не падает, а пропускает кадр", function()
+	-- Именно на этом клиент падал в Studio: GetMouseDelta возвращает Vector2,
+	-- и в функцию прилетал nil вместо dy.
+	local state = BoltMachine.new(cfg)
+	eq(BoltMachine.feed(state, nil, cfg), nil, "nil")
+	eq(BoltMachine.feed(state, "abc", cfg), nil, "строка")
+	eq(BoltMachine.feed(state, {}, cfg), nil, "таблица")
+	eq(state.phase, 0, "фаза не изменилась")
+	eq(state.travel, 0, "прогресс не изменился")
+end)
+
 test("движение обратно откатывает прогресс, но не в минус", function()
 	local state = BoltMachine.new(cfg)
 	BoltMachine.feed(state, -60, cfg)

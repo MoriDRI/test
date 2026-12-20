@@ -131,7 +131,17 @@ function Hud.new()
 	self.noticeLabel.TextXAlignment = Enum.TextXAlignment.Center
 	self.noticeLabel.TextTransparency = 1
 
+	-- Версия в правом нижнем углу: видно, что в Studio именно свежий код.
+	self.versionLabel = makeLabel(gui, "Version", UDim2.new(0, 200, 0, 18), UDim2.new(1, -14, 1, -20),
+		Vector2.new(1, 1), 14, TEXT_DIM)
+	self.versionLabel.TextXAlignment = Enum.TextXAlignment.Right
+	self.versionLabel.Text = ""
+
 	return self
+end
+
+function Hud:setVersion(version)
+	self.versionLabel.Text = "PvE prototype v" .. tostring(version)
 end
 
 function Hud:setGrabbing(grabbing)
