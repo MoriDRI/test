@@ -131,9 +131,15 @@ function Hud.new()
 	self.noticeLabel.TextXAlignment = Enum.TextXAlignment.Center
 	self.noticeLabel.TextTransparency = 1
 
+	-- Диагностика жеста: видно, считывается ли мышь и каким источником.
+	-- Полезна, когда «затвор не реагирует» и надо понять почему.
+	self.debugLabel = makeLabel(gui, "Debug", UDim2.new(0, 320, 0, 16), UDim2.new(0, 18, 1, -22),
+		Vector2.new(0, 1), 14, TEXT_DIM)
+	self.debugLabel.Text = ""
+
 	-- Версия в правом нижнем углу: видно, что в Studio именно свежий код.
 	self.versionLabel = makeLabel(gui, "Version", UDim2.new(0, 200, 0, 18), UDim2.new(1, -14, 1, -20),
-		Vector2.new(1, 1), 14, TEXT_DIM)
+		Vector2.new(1, 1), 16, ACCENT)
 	self.versionLabel.TextXAlignment = Enum.TextXAlignment.Right
 	self.versionLabel.Text = ""
 
@@ -155,7 +161,7 @@ function Hud:notify(text)
 end
 
 -- Сколько патронов показывать: в магазине + патрон в патроннике.
-function Hud:update(state, cfg, grabbing, shots, hits, dt)
+function Hud:update(state, cfg, grabbing, shots, hits, dt, debugDY, debugSource)
 	-- Затухание уведомления — каждый кадр, это дешёвая операция над одним объектом.
 	if self.noticeTime > 0 then
 		self.noticeTime = self.noticeTime - dt
@@ -213,6 +219,11 @@ function Hud:update(state, cfg, grabbing, shots, hits, dt)
 	self.chamberLabel.Text = chamberText
 	self.chamberLabel.TextColor3 = state.chambered and TEXT_DIM or ACCENT_STIFF
 	self.scoreLabel.Text = string.format("ВЫСТРЕЛОВ %d   ПОПАДАНИЙ %d", shots, hits)
+
+	local progressPercent = math.floor(math.clamp(state.travel / math.max(1, state.phase == 0 and state.spent
+		and (cfg.PhaseTravel * cfg.StiffMultiplier) or cfg.PhaseTravel), 0, 1) * 100)
+	self.debugLabel.Text = string.format("мышь %+.1f px (%s) · жест %d%%",
+		debugDY or 0, debugSource or "-", progressPercent)
 end
 
 return Hud

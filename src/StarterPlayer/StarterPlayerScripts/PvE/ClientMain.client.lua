@@ -78,9 +78,17 @@ local command = Net.command()
 local eventRemote = Net.event()
 
 local grabbing = false
-local frozenCameraCFrame = nil
+local frozenCameraRotation = nil
 local shots = 0
 local hits = 0
+
+-- Диагностика жеста: последнее смещение мыши и откуда оно взялось.
+-- Видна на панели внизу — по ней сразу понятно, считывается ли мышь.
+local mouseLastY = nil
+local grabTime = 0
+local grabTravel = 0
+local debugDY = 0
+local debugSource = "-"
 
 -- ---------------------------------------------------------------------------
 -- Захват рукоятки
@@ -91,9 +99,14 @@ local function beginGrab()
 	end
 	grabbing = true
 	-- Замораживаем камеру: иначе рывок мышью крутит обзор, а не тянет затвор.
-	frozenCameraCFrame = camera.CFrame
+	frozenCameraRotation = camera.CFrame - camera.CFrame.Position
 	camera.CameraType = Enum.CameraType.Scriptable
 	UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+
+	mouseLastY = nil
+	grabTime = 0
+	grabTravel = 0
+
 	hud:setGrabbing(true)
 end
 
@@ -102,7 +115,7 @@ local function endGrab()
 		return
 	end
 	grabbing = false
-	frozenCameraCFrame = nil
+	frozenCameraRotation = nil
 	camera.CameraType = Enum.CameraType.Custom
 	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 	hud:setGrabbing(false)
@@ -273,11 +286,58 @@ local function reportError(scope, err)
 	hud:notify("Ошибка клиента — подробности в Output")
 end
 
+--[[
+	Чтение вертикального движения мыши.
+
+	Важная деталь Roblox: при CameraType = Scriptable движок может сам отпустить
+	захват курсора, и тогда GetMouseDelta() возвращает нули — жест «есть», но
+	нулевой длины. Поэтому:
+	  1) каждый кадр принудительно возвращаем захват (LockCenter);
+	  2) если дельта нулевая, берём разницу положения курсора за кадр —
+	     это работает и с освобождённым курсором.
+]]
+local function readMouseDeltaY()
+	local dy = UserInputService:GetMouseDelta().Y -- Vector2 -> .Y
+	local source = "delta"
+
+	local location = UserInputService:GetMouseLocation()
+	if math.abs(dy) < 0.001 and mouseLastY then
+		dy = location.Y - mouseLastY
+		source = "cursor"
+	end
+	mouseLastY = location.Y
+
+	return dy, source
+end
+
 -- Жест: отдельно, потому что он трогает камеру и обязан вернуть её назад.
-local function updateGesture()
-	camera.CFrame = frozenCameraCFrame
-	local mouseDelta = UserInputService:GetMouseDelta() -- Vector2
-	local event = BoltMachine.feed(state, mouseDelta.Y, cfg)
+local function updateGesture(dt)
+	-- Возвращаем захват каждый кадр: движок любит его сбрасывать.
+	UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+
+	-- Поворот заморожен, но камера едет за персонажем: иначе после отпускания
+	-- Q игрока «телепортирует» обратно туда, где он начал жест.
+	local character = player.Character
+	local head = character and character:FindFirstChild("Head")
+	if head and frozenCameraRotation then
+		camera.CFrame = CFrame.new(head.Position) * frozenCameraRotation
+	elseif frozenCameraRotation then
+		camera.CFrame = frozenCameraRotation
+	end
+
+	grabTime = grabTime + dt
+
+	local dy, source = readMouseDeltaY()
+	debugDY = dy
+	debugSource = source
+	grabTravel = grabTravel + math.abs(dy)
+
+	-- Мышь не даёт движения уже полсекунды — подсказываем, что делать.
+	if grabTime > 0.6 and grabTravel < 1 then
+		hud:notify("Движение мыши не считывается — щёлкни по окну игры и попробуй снова")
+	end
+
+	local event = BoltMachine.feed(state, dy, cfg)
 	if event then
 		onPhaseAdvanced(event)
 	end
@@ -287,7 +347,7 @@ end
 local function updateVisuals(dt)
 	viewModel:update(camera, state, cfg, dt, grabbing)
 	impacts:update(dt)
-	hud:update(state, cfg, grabbing, shots, hits, dt)
+	hud:update(state, cfg, grabbing, shots, hits, dt, debugDY, debugSource)
 end
 
 local function updateFrame(dt)
@@ -311,7 +371,7 @@ local function updateFrame(dt)
 	end
 
 	if grabbing then
-		local gestureOk, gestureErr = pcall(updateGesture)
+		local gestureOk, gestureErr = pcall(updateGesture, dt)
 		if not gestureOk then
 			reportError("жесте затвора", gestureErr)
 			endGrab()
