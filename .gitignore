@@ -1,0 +1,16 @@
+# Roblox Studio
+*.rbxl
+*.rbxl.lock
+*.rbxlx
+*.rbxlx.lock
+*.rbxm.lock
+sourcemap.json
+
+# Python (сборщик .rbxmx и тесты)
+__pycache__/
+*.pyc
+.venv/
+
+# ОС
+.DS_Store
+Thumbs.db

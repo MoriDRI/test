@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lua-logic:
+    name: Логика затвора (без Roblox)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Установить lupa (Lua внутри Python)
+        run: pip install lupa
+
+      - name: Прогнать тесты логики
+        run: python3 tests/run_tests.py
+
+  rbxmx-up-to-date:
+    name: Файлы build/ собраны из src/
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Пересобрать .rbxmx
+        run: python3 tools/build_rbxmx.py
+
+      - name: Проверить, что в репозитории лежит свежая сборка
+        run: |
+          if ! git diff --quiet -- build; then
+            echo "::error::build/ устарел. Запусти python3 tools/build_rbxmx.py и закоммить результат."
+            git diff --stat -- build
+            exit 1
+          fi

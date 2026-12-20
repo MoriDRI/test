@@ -1,0 +1,31 @@
+{
+  "name": "PvEBoltPrototype",
+  "globIgnorePaths": ["**/*.spec.lua"],
+  "tree": {
+    "$className": "DataModel",
+
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "PvE": {
+        "$path": "src/ReplicatedStorage/PvE"
+      }
+    },
+
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "PvE": {
+        "$path": "src/ServerScriptService/PvE"
+      }
+    },
+
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "PvE": {
+          "$path": "src/StarterPlayer/StarterPlayerScripts/PvE"
+        }
+      }
+    }
+  }
+}

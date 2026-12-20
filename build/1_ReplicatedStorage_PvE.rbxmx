@@ -1,0 +1,425 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+<Item class="Folder" referent="RBX3">
+<Properties>
+<string name="Name">PvE</string>
+</Properties>
+<Item class="ModuleScript" referent="RBX0">
+<Properties>
+<string name="Name">BoltMachine</string>
+<ProtectedString name="Source"><![CDATA[--[[
+	BoltMachine — чистая логика затвора. Никакого Roblox API.
+
+	Почему отдельный модуль:
+	  • его можно прогнать тестами без Studio (см. tests/);
+	  • одна и та же логика работает на клиенте (предсказание) и на сервере
+	    (проверка), поэтому рассинхрона «по определению» быть не может;
+	  • внутри нет ни одного Instance.new и ни одного цикла по миру — это дёшево.
+
+	Состояние (обычная таблица):
+	  phase       — текущая фаза (0..3)
+	  travel      — сколько пикселей мыши уже набрано в текущей фазе
+	  lockout     — пауза после фазы, во время неё жесты игнорируются
+	  chambered   — есть ли патрон/гильза в патроннике
+	  spent       — гильза в патроннике уже прострелена (затвор «закис»)
+	  mag         — патронов в магазине
+	  reloading   — идёт ли смена магазина
+	  reloadT     — сколько осталось до конца смены
+	  lastFire    — время последнего выстрела (для серверного ограничителя)
+]]
+
+local BoltMachine = {}
+
+-- События, которые возвращает feed/advance. Клиент по ним проигрывает звук
+-- и анимацию, сервер — меняет атрибуты.
+BoltMachine.Event = {
+	Unlock = "unlock", -- рукоятка поднята
+	Eject = "eject", -- затвор отведён, гильза вылетела
+	Extract = "extract", -- затвор отведён, но патронника не было (пусто)
+	Chamber = "chamber", -- дослан патрон из магазина
+	DryChamber = "drychamber", -- дослали вхолостую: магазин пуст
+	Lock = "lock", -- рукоятка опущена, можно стрелять
+	Reloaded = "reloaded", -- магазин сменён
+}
+
+local PHASE_LOCKED = 0
+
+-- ---------------------------------------------------------------------------
+-- Создание состояния
+-- ---------------------------------------------------------------------------
+function BoltMachine.new(cfg)
+	return {
+		phase = PHASE_LOCKED,
+		travel = 0,
+		lockout = 0,
+		-- На старте: один патрон в стволе, остальные в магазине.
+		chambered = true,
+		spent = false,
+		mag = math.max(0, cfg.MagSize - 1),
+		reloading = false,
+		reloadT = 0,
+		lastFire = 0,
+	}
+end
+
+-- ---------------------------------------------------------------------------
+-- Сколько мыши нужно для текущей фазы
+-- ---------------------------------------------------------------------------
+function BoltMachine.requiredTravel(state, cfg)
+	local base = cfg.PhaseTravel
+	if state.phase == PHASE_LOCKED and state.spent then
+		return base * cfg.StiffMultiplier
+	end
+	return base
+end
+
+-- Прогресс текущей фазы: 0..1. Нужен только для HUD и вида затвора.
+function BoltMachine.progress(state, cfg)
+	local need = BoltMachine.requiredTravel(state, cfg)
+	if need <= 0 then
+		return 0
+	end
+	local p = state.travel / need
+	if p < 0 then
+		return 0
+	elseif p > 1 then
+		return 1
+	end
+	return p
+end
+
+-- ---------------------------------------------------------------------------
+-- Переход фазы (без учёта жеста). Используется и клиентом, и сервером.
+-- ---------------------------------------------------------------------------
+function BoltMachine.advance(state, cfg)
+	local transition = cfg.Transitions[state.phase]
+	if not transition then
+		return nil
+	end
+
+	state.phase = transition.to
+	state.travel = 0
+
+	local to = transition.to
+	if to == 2 then
+		-- Затвор полностью сзади: гильза (или патрон) выходит из патронника.
+		if state.chambered then
+			state.chambered = false
+			state.spent = false
+			return BoltMachine.Event.Eject
+		end
+		return BoltMachine.Event.Extract
+	elseif to == 3 then
+		-- Затвор пошёл вперёд: если в магазине есть патрон — он в патроннике.
+		if state.mag > 0 then
+			state.mag = state.mag - 1
+			state.chambered = true
+			state.spent = false
+			return BoltMachine.Event.Chamber
+		end
+		state.chambered = false
+		return BoltMachine.Event.DryChamber
+	elseif to == PHASE_LOCKED then
+		return BoltMachine.Event.Lock
+	end
+	return BoltMachine.Event.Unlock
+end
+
+-- ---------------------------------------------------------------------------
+-- Жест мышью.
+--   dy — смещение мыши по вертикали в пикселях за кадр (вниз = плюс).
+-- Возвращает событие (см. BoltMachine.Event) или nil.
+-- ---------------------------------------------------------------------------
+function BoltMachine.feed(state, dy, cfg)
+	if state.reloading or state.lockout > 0 then
+		return nil
+	end
+
+	local transition = cfg.Transitions[state.phase]
+	if not transition then
+		return nil
+	end
+
+	-- dir = 1 -> нужен рывок вверх (dy < 0), dir = -1 -> вниз (dy > 0)
+	local delta = -dy * transition.dir
+	if delta == 0 then
+		return nil
+	end
+
+	local needed = BoltMachine.requiredTravel(state, cfg)
+	local travel = state.travel + delta
+
+	if travel >= needed then
+		-- Фаза достигла нужного положения — срабатывает сразу, как в жизни.
+		state.lockout = cfg.LockoutTime
+		return BoltMachine.advance(state, cfg)
+	end
+
+	-- Игрок передумал и повёл мышь обратно: прогресс откатывается, но не в минус.
+	if travel < 0 then
+		travel = 0
+	end
+	state.travel = travel
+	return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Таймеры: пауза между фазами и смена магазина.
+-- Вызывать каждый кадр на клиенте и в серверном цикле (если идёт перезарядка).
+-- ---------------------------------------------------------------------------
+function BoltMachine.tick(state, dt, cfg)
+	if state.lockout > 0 then
+		state.lockout = state.lockout - dt
+		if state.lockout < 0 then
+			state.lockout = 0
+		end
+	end
+
+	if state.reloading then
+		state.reloadT = state.reloadT - dt
+		if state.reloadT <= 0 then
+			state.reloading = false
+			state.reloadT = 0
+			state.mag = cfg.MagSize
+			state.travel = 0
+			return BoltMachine.Event.Reloaded
+		end
+	end
+
+	return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Выстрел. now — os.clock() на сервере, на клиенте можно не передавать.
+-- ---------------------------------------------------------------------------
+function BoltMachine.fire(state, cfg, now)
+	if state.reloading then
+		return false
+	end
+	if state.phase ~= PHASE_LOCKED then
+		return false
+	end
+	if not state.chambered or state.spent then
+		return false
+	end
+	if now and (now - state.lastFire) < cfg.FireMinInterval then
+		return false
+	end
+
+	state.spent = true
+	if now then
+		state.lastFire = now
+	end
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Начало смены магазина.
+-- ---------------------------------------------------------------------------
+function BoltMachine.startReload(state, cfg)
+	if state.reloading then
+		return false
+	end
+	if state.mag >= cfg.MagSize then
+		return false
+	end
+	state.reloading = true
+	state.reloadT = cfg.ReloadTime
+	state.travel = 0
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Мягкая синхронизация клиента с сервером: берём только «факты» (фаза, патроны),
+-- прогресс жеста остаётся клиентским.
+-- ---------------------------------------------------------------------------
+function BoltMachine.applyServerState(state, serverPhase, serverMag, serverChambered, serverSpent, serverReloading)
+	state.phase = serverPhase
+	state.mag = serverMag
+	state.chambered = serverChambered
+	state.spent = serverSpent
+	state.reloading = serverReloading
+	state.travel = 0
+end
+
+return BoltMachine
+]]></ProtectedString>
+</Properties>
+</Item>
+<Item class="ModuleScript" referent="RBX1">
+<Properties>
+<string name="Name">Config</string>
+<ProtectedString name="Source"><![CDATA[--[[
+	Config — единственное место, где лежат настройки прототипа.
+
+	Правило: числа и клавиши меняем только здесь, логику не трогаем.
+	Модуль общий для сервера и клиента (лежит в ReplicatedStorage), поэтому
+	и сервер, и клиент видят абсолютно одинаковые значения.
+]]
+
+local Config = {}
+
+-- ---------------------------------------------------------------------------
+-- Механика затвора
+-- ---------------------------------------------------------------------------
+Config.Bolt = {
+	-- Сколько патронов в магазине (один патрон при этом уже в стволе).
+	MagSize = 5,
+
+	-- Время смены магазина, секунд.
+	ReloadTime = 2.4,
+
+	-- ЖЕСТ МЫШЬЮ: сколько пикселей нужно протащить курсор, чтобы фаза сработала.
+	-- 110 — короткий, но уверенный рывок. Меньше — будет срабатывать от дрожи.
+	PhaseTravel = 110,
+
+	-- После выстрела затвор «закисает»: чтобы стронуть рукоятку,
+	-- нужно протащить мышь в 1.45 раза дальше.
+	StiffMultiplier = 1.45,
+
+	-- Пауза после каждой фазы, чтобы один размашистый рывок не проскочил
+	-- сразу две фазы. Секунды.
+	LockoutTime = 0.07,
+
+	-- Как сильно затвор визуально отходит назад (в studs). Только вид.
+	BoltSlide = 0.19,
+
+	-- Ограничители на сервере (защита от автокликера / лагов).
+	PhaseMinInterval = 0.05, -- не чаще одной фазы за 50 мс
+	FireMinInterval = 0.12, -- не чаще одного выстрела за 120 мс
+
+	-- Урон и дальность пули (пока просто рейкаст, без пробития).
+	Damage = 55,
+	Range = 900,
+
+	-- Фазы. 0 — затвор закрыт и готов к выстрелу.
+	Phases = { Locked = 0, HandleUp = 1, Back = 2, Forward = 3 },
+
+	-- Подписи для HUD.
+	PhaseNames = {
+		[0] = "ЗАТВОР ЗАКРЫТ",
+		[1] = "РУКОЯТКА ПОДНЯТА",
+		[2] = "ЗАТВОР ОТВЕДЁН",
+		[3] = "ЗАТВОР ДОСЛАН",
+	},
+
+	-- Переходы между фазами.
+	--   dir =  1  -> нужен рывок мыши ВВЕРХ  (dy отрицательный)
+	--   dir = -1  -> нужен рывок мыши ВНИЗ   (dy положительный)
+	Transitions = {
+		[0] = { to = 1, dir = 1, hint = "↑ подними рукоятку" },
+		[1] = { to = 2, dir = -1, hint = "↓ потяни затвор назад" },
+		[2] = { to = 3, dir = 1, hint = "↑ дослать затвор вперёд" },
+		[3] = { to = 0, dir = -1, hint = "↓ опусти рукоятку" },
+	},
+}
+
+-- ---------------------------------------------------------------------------
+-- Управление
+-- ---------------------------------------------------------------------------
+Config.Controls = {
+	-- Держи эту клавишу, чтобы «взяться» за рукоятку затвора.
+	-- Пока держишь — камера замирает, и всё движение мыши идёт в затвор.
+	GrabKey = Enum.KeyCode.Q,
+	ReloadKey = Enum.KeyCode.R,
+	FireButton = Enum.UserInputType.MouseButton1,
+}
+
+-- ---------------------------------------------------------------------------
+-- Мир прототипа
+-- ---------------------------------------------------------------------------
+Config.World = {
+	ArenaSize = 420, -- размер площадки в studs
+	DummyDistance = 70, -- на каком расстоянии стоят мишени
+	DummyCount = 3,
+	DummyHealth = 100,
+	DummyRespawnTime = 3,
+}
+
+return Config
+]]></ProtectedString>
+</Properties>
+</Item>
+<Item class="ModuleScript" referent="RBX2">
+<Properties>
+<string name="Name">Net</string>
+<ProtectedString name="Source"><![CDATA[--[[
+	Net — очень тонкая обёртка над RemoteEvent'ами.
+
+	Специально сделано два ремоута на весь прототип (а не по одному на команду):
+	  • PvE_Command: клиент -> сервер (команды игрока)
+	  • PvE_Event:   сервер -> клиент (события мира: попадания и т.п.)
+
+	Команда — это первый аргумент (строка), дальше идут её параметры.
+	Чем меньше ремоутов и чем короче пакеты, тем дешевле сеть на слабых ПК.
+
+	Состояние затвора НЕ отправляется ремоутами: оно живёт в атрибутах игрока
+	(PvE_Phase, PvE_Mag, ...) — Roblox реплицирует атрибуты сам и очень дёшево.
+]]
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Net = {}
+
+Net.FolderName = "PvE_Net"
+Net.CommandName = "PvE_Command"
+Net.EventName = "PvE_Event"
+
+Net.Command = {
+	Bolt = "bolt", -- аргумент: ожидаемая фаза (число)
+	Fire = "fire", -- аргумент: направление прицеливания (Vector3)
+	Reload = "reload",
+}
+
+Net.Event = {
+	Impact = "impact", -- аргументы: позиция (Vector3), нормаль (Vector3), материал
+	Shot = "shot", -- аргументы: попал (boolean)
+	Correction = "correction", -- аргументы: фаза (number) — «сервер не согласен»
+}
+
+local function ensureFolder()
+	local folder = ReplicatedStorage:FindFirstChild(Net.FolderName)
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = Net.FolderName
+		folder.Parent = ReplicatedStorage
+	end
+	return folder
+end
+
+-- Вызывается один раз на сервере (в самом начале серверного скрипта).
+function Net.setup()
+	assert(RunService:IsServer(), "Net.setup() можно вызывать только на сервере")
+
+	local folder = ensureFolder()
+	for _, name in ipairs({ Net.CommandName, Net.EventName }) do
+		if not folder:FindFirstChild(name) then
+			local remote = Instance.new("RemoteEvent")
+			remote.Name = name
+			remote.Parent = folder
+		end
+	end
+end
+
+local function getRemote(name)
+	local folder = ReplicatedStorage:WaitForChild(Net.FolderName, 20)
+	if not folder then
+		error("Не найден " .. Net.FolderName .. ". Серверный скрипт запущен?", 2)
+	end
+	return folder:WaitForChild(name, 20)
+end
+
+function Net.command()
+	return getRemote(Net.CommandName)
+end
+
+function Net.event()
+	return getRemote(Net.EventName)
+end
+
+return Net
+]]></ProtectedString>
+</Properties>
+</Item>
+</Item>
+</roblox>

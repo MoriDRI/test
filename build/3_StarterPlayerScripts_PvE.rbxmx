@@ -1,0 +1,859 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+<Item class="Folder" referent="RBX4">
+<Properties>
+<string name="Name">PvE</string>
+</Properties>
+<Item class="LocalScript" referent="RBX0">
+<Properties>
+<string name="Name">ClientMain</string>
+<ProtectedString name="Source"><![CDATA[--[[
+	ClientMain — единственный цикл на клиенте.
+
+	Схема прототипа:
+	  • клиент держит СВОЮ копию состояния (предсказание) — поэтому затвор
+	    отзывается мгновенно, без ожидания сервера;
+	  • сервер держит настоящую копию и публикует её в атрибутах игрока;
+	  • если они расходятся, клиент молча подстраивается под сервер.
+
+	Управление:
+	  Q (держать) — взяться за рукоятку затвора. Камера замирает,
+	                всё движение мыши идёт в затвор.
+	  Движение мыши вверх/вниз — фазы затвора (подсказка внизу экрана).
+	  ЛКМ — выстрел (только с закрытым затвором и патроном в стволе).
+	  R   — смена магазина.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local PvE = ReplicatedStorage:WaitForChild("PvE")
+local Config = require(PvE:WaitForChild("Config"))
+local BoltMachine = require(PvE:WaitForChild("BoltMachine"))
+local Net = require(PvE:WaitForChild("Net"))
+
+local ViewModel = require(script.Parent:WaitForChild("ViewModel"))
+local Hud = require(script.Parent:WaitForChild("Hud"))
+local Impacts = require(script.Parent:WaitForChild("Impacts"))
+
+local cfg = Config.Bolt
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- Первое лицо: без него игрок видит свою голову и рукоятку в спине.
+player.CameraMode = Enum.CameraMode.LockFirstPerson
+
+local state = BoltMachine.new(cfg)
+local viewModel = ViewModel.new()
+local hud = Hud.new()
+local impacts = Impacts.new(10)
+
+local command = Net.command()
+local eventRemote = Net.event()
+
+local grabbing = false
+local frozenCameraCFrame = nil
+local shots = 0
+local hits = 0
+
+-- ---------------------------------------------------------------------------
+-- Захват рукоятки
+-- ---------------------------------------------------------------------------
+local function beginGrab()
+	if grabbing or state.reloading then
+		return
+	end
+	grabbing = true
+	-- Замораживаем камеру: иначе рывок мышью крутит обзор, а не тянет затвор.
+	frozenCameraCFrame = camera.CFrame
+	camera.CameraType = Enum.CameraType.Scriptable
+	UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+	hud:setGrabbing(true)
+end
+
+local function endGrab()
+	if not grabbing then
+		return
+	end
+	grabbing = false
+	frozenCameraCFrame = nil
+	camera.CameraType = Enum.CameraType.Custom
+	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	hud:setGrabbing(false)
+end
+
+-- ---------------------------------------------------------------------------
+-- Стрельба и перезарядка
+-- ---------------------------------------------------------------------------
+local function fire()
+	if state.reloading then
+		hud:notify("Идёт смена магазина")
+		return
+	end
+	if state.phase ~= 0 then
+		hud:notify("Сначала закрой затвор")
+		return
+	end
+	if not state.chambered then
+		hud:notify("Патронник пуст — передёрни затвор")
+		return
+	end
+	if state.spent then
+		hud:notify("В патроннике гильза — передёрни затвор")
+		return
+	end
+
+	if not BoltMachine.fire(state, cfg) then
+		return
+	end
+
+	shots = shots + 1
+	viewModel.recoil = 1
+	command:FireServer(Net.Command.Fire, camera.CFrame.LookVector)
+end
+
+local function reload()
+	if BoltMachine.startReload(state, cfg) then
+		command:FireServer(Net.Command.Reload)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Ввод
+-- ---------------------------------------------------------------------------
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then
+		return
+	end
+	if input.KeyCode == Config.Controls.GrabKey then
+		beginGrab()
+	elseif input.KeyCode == Config.Controls.ReloadKey then
+		reload()
+	elseif input.UserInputType == Config.Controls.FireButton then
+		fire()
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.KeyCode == Config.Controls.GrabKey then
+		endGrab()
+	end
+end)
+
+-- Если игрока убили прямо во время жеста — обязательно вернуть камеру.
+local function bindCharacter(character)
+	local humanoid = character:WaitForChild("Humanoid", 10)
+	if humanoid then
+		humanoid.Died:Connect(function()
+			endGrab()
+			viewModel:setVisible(false)
+		end)
+	end
+end
+
+if player.Character then
+	bindCharacter(player.Character)
+end
+player.CharacterAdded:Connect(function(character)
+	bindCharacter(character)
+	viewModel:setVisible(true)
+	player.CameraMode = Enum.CameraMode.LockFirstPerson
+end)
+
+-- ---------------------------------------------------------------------------
+-- Синхронизация с сервером (атрибуты реплицируются сами, бесплатно)
+-- ---------------------------------------------------------------------------
+local ATTRS = { "PvE_Phase", "PvE_Mag", "PvE_Chambered", "PvE_Spent", "PvE_Reloading" }
+
+local function syncFromServer()
+	local phase = player:GetAttribute("PvE_Phase")
+	local mag = player:GetAttribute("PvE_Mag")
+	local chambered = player:GetAttribute("PvE_Chambered")
+	local spent = player:GetAttribute("PvE_Spent")
+	local reloading = player:GetAttribute("PvE_Reloading")
+
+	if phase == nil or mag == nil or chambered == nil or spent == nil or reloading == nil then
+		return
+	end
+
+	if phase ~= state.phase then
+		-- Сервер и клиент разошлись: принимаем серверную версию целиком.
+		BoltMachine.applyServerState(state, phase, mag, chambered, spent, reloading)
+		if reloading and state.reloadT <= 0 then
+			state.reloadT = cfg.ReloadTime
+		end
+	else
+		-- Фаза совпадает: забираем только «факты», прогресс жеста не трогаем.
+		state.mag = mag
+		state.chambered = chambered
+		state.spent = spent
+		state.reloading = reloading
+	end
+end
+
+for _, attrName in ipairs(ATTRS) do
+	player:GetAttributeChangedSignal(attrName):Connect(syncFromServer)
+end
+syncFromServer()
+
+-- ---------------------------------------------------------------------------
+-- События от сервера
+-- ---------------------------------------------------------------------------
+eventRemote.OnClientEvent:Connect(function(kind, a, b, c)
+	if kind == Net.Event.Impact then
+		-- a — позиция, b — нормаль, c — материал поверхности
+		impacts:spawn(a, b, c)
+	elseif kind == Net.Event.Shot then
+		if a == true then
+			hits = hits + 1
+		end
+	elseif kind == Net.Event.Correction then
+		syncFromServer()
+	end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Событие завершения фазы затвора
+-- ---------------------------------------------------------------------------
+local function onPhaseAdvanced(event)
+	if event == BoltMachine.Event.Eject then
+		viewModel:ejectCasing(camera, cfg)
+	elseif event == BoltMachine.Event.DryChamber then
+		hud:notify("Магазин пуст — нажми R")
+	elseif event == BoltMachine.Event.Lock and not state.chambered then
+		hud:notify("Затвор закрыт, но патронник пуст")
+	end
+
+	-- Просим сервер подтвердить фазу.
+	command:FireServer(Net.Command.Bolt, state.phase)
+end
+
+-- ---------------------------------------------------------------------------
+-- Единственный RenderStepped
+-- ---------------------------------------------------------------------------
+local frameErrors = 0
+
+local function updateFrame(dt)
+	camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	-- Таймеры (пауза между фазами, смена магазина).
+	local timerEvent = BoltMachine.tick(state, dt, cfg)
+	if timerEvent == BoltMachine.Event.Reloaded then
+		hud:notify("Магазин сменён")
+	end
+
+	if state.reloading and grabbing then
+		endGrab()
+	end
+
+	-- Жест мышью: читаем смещение и «тянем» затвор.
+	if grabbing then
+		camera.CFrame = frozenCameraCFrame
+		local _, dy = UserInputService:GetMouseDelta()
+		local event = BoltMachine.feed(state, dy, cfg)
+		if event then
+			onPhaseAdvanced(event)
+		end
+	end
+
+	viewModel:update(camera, state, cfg, dt, grabbing)
+	impacts:update(dt)
+	hud:update(state, cfg, grabbing, shots, hits, dt)
+end
+
+-- Предохранитель: если во время жеста что-то упадёт, камера не должна
+-- остаться замороженной навсегда. Отпускаем захват и сообщаем об ошибке.
+local frameConnection
+
+frameConnection = RunService.RenderStepped:Connect(function(dt)
+	local ok, err = pcall(updateFrame, dt)
+	if ok then
+		return
+	end
+
+	frameErrors = frameErrors + 1
+	if grabbing then
+		endGrab()
+	end
+	if frameErrors == 1 then
+		warn("[PvE] Ошибка в клиентском цикле: " .. tostring(err))
+		hud:notify("Ошибка клиента — подробности в Output")
+	end
+	if frameErrors >= 5 then
+		frameConnection:Disconnect()
+		hud:notify("Клиентский цикл остановлен: смотри Output (F9)")
+	end
+end)
+]]></ProtectedString>
+</Properties>
+</Item>
+<Item class="ModuleScript" referent="RBX1">
+<Properties>
+<string name="Name">Hud</string>
+<ProtectedString name="Source"><![CDATA[--[[
+	Hud — подсказки и состояние оружия на экране.
+
+	Всё создаётся кодом, никаких картинок и ассетов. Обновление текста
+	ограничено ~20 раз в секунду: чаще читать состояние незачем, а каждый
+	SetText — это перестройка текста.
+]]
+
+local Players = game:GetService("Players")
+
+local Hud = {}
+Hud.__index = Hud
+
+local PANEL_BG = Color3.fromRGB(14, 16, 19)
+local TEXT_MAIN = Color3.fromRGB(232, 234, 238)
+local TEXT_DIM = Color3.fromRGB(150, 156, 164)
+local ACCENT = Color3.fromRGB(228, 176, 66)
+local ACCENT_STIFF = Color3.fromRGB(226, 108, 62)
+local GOOD = Color3.fromRGB(120, 200, 140)
+
+local function makeLabel(parent, name, size, position, anchor, textSize, color)
+	local label = Instance.new("TextLabel")
+	label.Name = name
+	label.BackgroundTransparency = 1
+	label.Size = size
+	label.Position = position
+	label.AnchorPoint = anchor
+	label.Font = Enum.Font.Code
+	label.TextSize = textSize
+	label.TextColor3 = color or TEXT_MAIN
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Text = ""
+	label.Parent = parent
+	return label
+end
+
+function Hud.new()
+	local player = Players.LocalPlayer
+	local playerGui = player:WaitForChild("PlayerGui")
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PvE_Hud"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = playerGui
+
+	local self = setmetatable({
+		gui = gui,
+		acc = 0,
+		noticeTime = 0,
+	}, Hud)
+
+	-- Панель снизу по центру: состояние затвора + подсказка + полоса прогресса.
+	local panel = Instance.new("Frame")
+	panel.Name = "Panel"
+	panel.AnchorPoint = Vector2.new(0.5, 1)
+	panel.Position = UDim2.new(0.5, 0, 1, -26)
+	panel.Size = UDim2.new(0, 460, 0, 104)
+	panel.BackgroundColor3 = PANEL_BG
+	panel.BackgroundTransparency = 0.2
+	panel.BorderSizePixel = 0
+	panel.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = panel
+
+	self.stateLabel = makeLabel(panel, "State", UDim2.new(1, -24, 0, 20), UDim2.new(0, 12, 0, 10),
+		Vector2.zero, 18, TEXT_MAIN)
+
+	self.hintLabel = makeLabel(panel, "Hint", UDim2.new(1, -24, 0, 30), UDim2.new(0, 12, 0, 34),
+		Vector2.zero, 24, ACCENT)
+
+	self.hintLabel.TextXAlignment = Enum.TextXAlignment.Center
+	self.stateLabel.TextXAlignment = Enum.TextXAlignment.Center
+
+	local barBg = Instance.new("Frame")
+	barBg.Name = "BarBackground"
+	barBg.Position = UDim2.new(0, 12, 1, -24)
+	barBg.Size = UDim2.new(1, -24, 0, 8)
+	barBg.BackgroundColor3 = Color3.fromRGB(54, 58, 64)
+	barBg.BorderSizePixel = 0
+	barBg.Parent = panel
+
+	local barCorner = Instance.new("UICorner")
+	barCorner.CornerRadius = UDim.new(0, 3)
+	barCorner.Parent = barBg
+
+	self.barFill = Instance.new("Frame")
+	self.barFill.Name = "BarFill"
+	self.barFill.Size = UDim2.new(0, 0, 1, 0)
+	self.barFill.BackgroundColor3 = ACCENT
+	self.barFill.BorderSizePixel = 0
+	self.barFill.Parent = barBg
+
+	local fillCorner = Instance.new("UICorner")
+	fillCorner.CornerRadius = UDim.new(0, 3)
+	fillCorner.Parent = self.barFill
+
+	-- Левый верх: патроны.
+	local ammoPanel = Instance.new("Frame")
+	ammoPanel.Name = "Ammo"
+	ammoPanel.Position = UDim2.new(0, 18, 0, 18)
+	ammoPanel.Size = UDim2.new(0, 300, 0, 78)
+	ammoPanel.BackgroundColor3 = PANEL_BG
+	ammoPanel.BackgroundTransparency = 0.35
+	ammoPanel.BorderSizePixel = 0
+	ammoPanel.Parent = gui
+
+	local ammoCorner = Instance.new("UICorner")
+	ammoCorner.CornerRadius = UDim.new(0, 8)
+	ammoCorner.Parent = ammoPanel
+
+	self.ammoLabel = makeLabel(ammoPanel, "AmmoText", UDim2.new(1, -20, 0, 22),
+		UDim2.new(0, 10, 0, 8), Vector2.zero, 20, TEXT_MAIN)
+	self.chamberLabel = makeLabel(ammoPanel, "Chamber", UDim2.new(1, -20, 0, 18),
+		UDim2.new(0, 10, 0, 32), Vector2.zero, 16, TEXT_DIM)
+	self.controlsLabel = makeLabel(ammoPanel, "Controls", UDim2.new(1, -20, 0, 18),
+		UDim2.new(0, 10, 0, 52), Vector2.zero, 14, TEXT_DIM)
+	self.controlsLabel.Text = "Q — взяться · ЛКМ — огонь · R — магазин"
+
+	-- Правый верх: счётчики.
+	self.scoreLabel = makeLabel(gui, "Score", UDim2.new(0, 300, 0, 44), UDim2.new(1, -18, 0, 18),
+		Vector2.new(1, 0), 18, TEXT_MAIN)
+	self.scoreLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+	-- Всплывающее уведомление по центру.
+	self.noticeLabel = makeLabel(gui, "Notice", UDim2.new(0, 640, 0, 34), UDim2.new(0.5, 0, 0, 110),
+		Vector2.new(0.5, 0), 22, ACCENT_STIFF)
+	self.noticeLabel.TextXAlignment = Enum.TextXAlignment.Center
+	self.noticeLabel.TextTransparency = 1
+
+	return self
+end
+
+function Hud:setGrabbing(grabbing)
+	self.grabbing = grabbing
+end
+
+function Hud:notify(text)
+	self.noticeLabel.Text = text
+	self.noticeLabel.TextTransparency = 0
+	self.noticeTime = 1.8
+end
+
+-- Сколько патронов показывать: в магазине + патрон в патроннике.
+function Hud:update(state, cfg, grabbing, shots, hits, dt)
+	-- Затухание уведомления — каждый кадр, это дешёвая операция над одним объектом.
+	if self.noticeTime > 0 then
+		self.noticeTime = self.noticeTime - dt
+		if self.noticeTime <= 0 then
+			self.noticeLabel.TextTransparency = 1
+		elseif self.noticeTime < 0.5 then
+			self.noticeLabel.TextTransparency = 1 - self.noticeTime / 0.5
+		end
+	end
+
+	-- Текст обновляем не чаще 20 раз в секунду.
+	self.acc = self.acc + dt
+	if self.acc < 0.05 then
+		return
+	end
+	self.acc = 0
+
+	local boltReady = state.phase == 0 and state.chambered and not state.spent
+	local stiff = state.phase == 0 and state.spent
+
+	if state.reloading then
+		self.stateLabel.Text = "СМЕНА МАГАЗИНА"
+		self.hintLabel.Text = string.format("%.1f с", math.max(0, state.reloadT))
+		self.barFill.BackgroundColor3 = GOOD
+		self.barFill.Size = UDim2.new(math.clamp(1 - state.reloadT / math.max(0.01, cfg.ReloadTime), 0, 1), 0, 1, 0)
+	else
+		local transition = cfg.Transitions[state.phase]
+		self.stateLabel.Text = cfg.PhaseNames[state.phase] or "?"
+
+		if grabbing and transition then
+			self.hintLabel.Text = transition.hint
+		elseif boltReady then
+			self.hintLabel.Text = "готов к выстрелу"
+		elseif transition then
+			self.hintLabel.Text = "зажми Q и " .. transition.hint
+		else
+			self.hintLabel.Text = ""
+		end
+
+		local needed = state.phase == 0 and state.spent
+			and (cfg.PhaseTravel * cfg.StiffMultiplier) or cfg.PhaseTravel
+		local progress = math.clamp(state.travel / math.max(1, needed), 0, 1)
+		self.barFill.Size = UDim2.new(progress, 0, 1, 0)
+		self.barFill.BackgroundColor3 = stiff and ACCENT_STIFF or ACCENT
+	end
+
+	local chamberText
+	if state.chambered then
+		chamberText = state.spent and "в патроннике: СТРЕЛЯНАЯ ГИЛЬЗА" or "в патроннике: ПАТРОН"
+	else
+		chamberText = "в патроннике: ПУСТО"
+	end
+
+	self.ammoLabel.Text = string.format("МАГАЗИН  %d / %d", state.mag, cfg.MagSize)
+	self.chamberLabel.Text = chamberText
+	self.chamberLabel.TextColor3 = state.chambered and TEXT_DIM or ACCENT_STIFF
+	self.scoreLabel.Text = string.format("ВЫСТРЕЛОВ %d   ПОПАДАНИЙ %d", shots, hits)
+end
+
+return Hud
+]]></ProtectedString>
+</Properties>
+</Item>
+<Item class="ModuleScript" referent="RBX2">
+<Properties>
+<string name="Name">Impacts</string>
+<ProtectedString name="Source"><![CDATA[--[[
+	Impacts — пул маркеров попадания.
+
+	Пул вместо создания/удаления деталей: на каждое попадание мы переиспользуем
+	готовую деталь, поэтому нет ни Instance.new, ни сборки мусора в бою.
+	Цвет маркера зависит от материала поверхности — это первая ласточка
+	будущей системы «разные эффекты по материалу».
+]]
+
+local Impacts = {}
+Impacts.__index = Impacts
+
+local COLORS = {
+	[Enum.Material.Wood] = Color3.fromRGB(150, 108, 62),
+	[Enum.Material.WoodPlanks] = Color3.fromRGB(150, 108, 62),
+	[Enum.Material.Concrete] = Color3.fromRGB(150, 150, 150),
+	[Enum.Material.Brick] = Color3.fromRGB(168, 104, 88),
+	[Enum.Material.Metal] = Color3.fromRGB(210, 214, 220),
+	[Enum.Material.SmoothPlastic] = Color3.fromRGB(200, 120, 96),
+	[Enum.Material.Plastic] = Color3.fromRGB(180, 180, 180),
+}
+local DEFAULT_COLOR = Color3.fromRGB(210, 200, 180)
+
+function Impacts.new(count)
+	local folder = Instance.new("Folder")
+	folder.Name = "PvE_Impacts"
+	folder.Parent = workspace
+
+	local self = setmetatable({ entries = {}, index = 0, count = count }, Impacts)
+
+	for i = 1, count do
+		local part = Instance.new("Part")
+		part.Name = "Impact" .. i
+		part.Shape = Enum.PartType.Ball
+		part.Size = Vector3.new(0.2, 0.2, 0.2)
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part.Material = Enum.Material.Neon
+		part.CFrame = CFrame.new(0, -1000, 0)
+		part.Transparency = 1
+		part.Parent = folder
+
+		self.entries[i] = { part = part, t = 0, active = false }
+	end
+
+	return self
+end
+
+function Impacts:spawn(position, normal, material)
+	self.index = self.index % self.count + 1
+	local entry = self.entries[self.index]
+
+	local part = entry.part
+	part.Color = COLORS[material] or DEFAULT_COLOR
+	part.Size = Vector3.new(0.18, 0.18, 0.18)
+	part.CFrame = CFrame.new(position + normal * 0.06)
+	part.Transparency = 0
+
+	entry.t = 0
+	entry.active = true
+end
+
+function Impacts:update(dt)
+	for i = 1, self.count do
+		local entry = self.entries[i]
+		if entry.active then
+			entry.t = entry.t + dt
+			local life = 0.45
+			if entry.t >= life then
+				entry.active = false
+				entry.part.Transparency = 1
+				entry.part.CFrame = CFrame.new(0, -1000, 0)
+			else
+				local k = entry.t / life
+				entry.part.Transparency = k
+				local scale = 0.18 + k * 0.12
+				entry.part.Size = Vector3.new(scale, scale, scale)
+			end
+		end
+	end
+end
+
+return Impacts
+]]></ProtectedString>
+</Properties>
+</Item>
+<Item class="ModuleScript" referent="RBX3">
+<Properties>
+<string name="Name">ViewModel</string>
+<ProtectedString name="Source"><![CDATA[--[[
+	ViewModel — винтовка «в руках», собранная из простых деталей кодом.
+
+	Ключевые решения по производительности:
+	  • детали создаются ОДИН раз на клиенте (и существуют только у этого
+	    игрока: клиентские Instance не уходят на сервер и не реплицируются);
+	  • никакой физики: все детали Anchored, CanCollide = false, CanQuery = false;
+	  • каждый кадр выполняется ровно N присвоений CFrame, без Instance.new,
+	    без парсинга и без создания новых таблиц;
+	  • гильзы — пул из 4 готовых деталей, они не создаются и не удаляются.
+
+	Затвор двигается «по-настоящему»: положение рукоятки вычисляется из фазы
+	и прогресса жеста, поэтому игрок видит, что мышь реально тянет железо.
+]]
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local BoltMachine = require(ReplicatedStorage:WaitForChild("PvE"):WaitForChild("BoltMachine"))
+
+local ViewModel = {}
+ViewModel.__index = ViewModel
+
+-- Смещение винтовки относительно камеры (studs): вправо, вниз, вперёд.
+local BASE_OFFSET = CFrame.new(0.38, -0.42, -0.95)
+	* CFrame.Angles(math.rad(-1.5), math.rad(2.5), 0)
+
+-- Ось затвора в системе координат винтовки.
+local BOLT_PIVOT = CFrame.new(0, 0.055, 0.03)
+
+local CASING_COUNT = 4
+
+local function createPart(parent, name, size, offset, color, material, shape)
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Size = size
+	part.Color = color
+	part.Material = material
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CastShadow = false
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	if shape then
+		part.Shape = shape
+	end
+	part.CFrame = offset
+	part.Parent = parent
+	return part
+end
+
+function ViewModel.new()
+	local folder = Instance.new("Folder")
+	folder.Name = "PvE_ViewModel"
+	folder.Parent = workspace
+
+	local self = setmetatable({
+		folder = folder,
+		static = {}, -- { part = Part, offset = CFrame }
+		casings = {},
+		casingData = {},
+		recoil = 0,
+		handBlend = 0, -- 0 = рука на рукоятке, 1 = рука «взялась» за затвор
+	}, ViewModel)
+
+	local metal = Color3.fromRGB(58, 60, 66)
+	local darkMetal = Color3.fromRGB(38, 40, 44)
+	local wood = Color3.fromRGB(96, 66, 44)
+
+	local function add(name, size, offset, color, material, shape, rotation)
+		local cf = offset
+		if rotation then
+			cf = offset * rotation
+		end
+		local part = createPart(folder, name, size, cf, color, material, shape)
+		table.insert(self.static, { part = part, offset = cf })
+		return part
+	end
+
+	-- Основа: ствольная коробка, ствол, приклад, рукоять, магазин, оптика.
+	add("Receiver", Vector3.new(0.12, 0.14, 0.50), CFrame.new(0, 0, 0), metal, Enum.Material.Metal)
+	add("Barrel", Vector3.new(0.05, 0.05, 0.55), CFrame.new(0, 0.02, -0.50), darkMetal, Enum.Material.Metal)
+	add("Muzzle", Vector3.new(0.06, 0.06, 0.06), CFrame.new(0, 0.02, -0.78), darkMetal, Enum.Material.Metal)
+	add("Stock", Vector3.new(0.08, 0.12, 0.34), CFrame.new(0, -0.03, 0.40), wood, Enum.Material.Wood,
+		nil, CFrame.Angles(math.rad(-5), 0, 0))
+	add("Grip", Vector3.new(0.06, 0.16, 0.08), CFrame.new(0, -0.13, 0.17), wood, Enum.Material.Wood,
+		nil, CFrame.Angles(math.rad(18), 0, 0))
+	add("Magazine", Vector3.new(0.06, 0.13, 0.07), CFrame.new(0, -0.11, -0.05), darkMetal, Enum.Material.Metal,
+		nil, CFrame.Angles(math.rad(-8), 0, 0))
+	add("Scope", Vector3.new(0.30, 0.05, 0.05), CFrame.new(0, 0.11, -0.06), darkMetal, Enum.Material.Metal,
+		Enum.PartType.Cylinder, CFrame.Angles(0, math.rad(90), math.rad(90)))
+	add("FrontSight", Vector3.new(0.02, 0.06, 0.02), CFrame.new(0, 0.075, -0.72), darkMetal, Enum.Material.Metal)
+
+	-- Затвор: тело (цилиндр вдоль Z), рукоятка и набалдашник.
+	-- Эти три детали двигаются как одно целое.
+	local boltBody = createPart(folder, "BoltBody", Vector3.new(0.26, 0.038, 0.038), CFrame.new(),
+		Color3.fromRGB(120, 122, 128), Enum.Material.Metal, Enum.PartType.Cylinder)
+	boltBody.CFrame = CFrame.Angles(0, math.rad(90), 0)
+
+	local handle = createPart(folder, "BoltHandle", Vector3.new(0.09, 0.026, 0.026), CFrame.new(),
+		Color3.fromRGB(140, 142, 148), Enum.Material.Metal)
+	local knob = createPart(folder, "BoltKnob", Vector3.new(0.045, 0.045, 0.045), CFrame.new(),
+		Color3.fromRGB(150, 152, 158), Enum.Material.Metal, Enum.PartType.Ball)
+
+	self.boltParts = {
+		{ part = boltBody, offset = CFrame.Angles(0, math.rad(90), 0) }, -- тело по оси
+		{ part = handle, offset = CFrame.new(0.045, 0, 0) },
+		{ part = knob, offset = CFrame.new(0.095, 0, 0) },
+	}
+
+	-- Правая рука: на рукоятке затвора, пока игрок держит клавишу захвата.
+	self.hand = createPart(folder, "Hand", Vector3.new(0.075, 0.11, 0.075), CFrame.new(),
+		Color3.fromRGB(196, 150, 118), Enum.Material.SmoothPlastic)
+	self.handOffset = CFrame.new(0.115, -0.01, 0)
+
+	-- Пул гильз (латунь).
+	for i = 1, CASING_COUNT do
+		local casing = createPart(folder, "Casing" .. i, Vector3.new(0.02, 0.02, 0.07), CFrame.new(),
+			Color3.fromRGB(190, 150, 60), Enum.Material.Metal, Enum.PartType.Cylinder)
+		casing.CFrame = CFrame.new(0, -1000, 0)
+		casing.Transparency = 1
+		self.casings[i] = casing
+		self.casingData[i] = { t = 0, active = false, pos = Vector3.zero, vel = Vector3.zero }
+	end
+	self.casingIndex = 0
+
+	return self
+end
+
+-- ---------------------------------------------------------------------------
+-- Положение затвора из фазы и прогресса жеста.
+--   phase 0: рукоятка опущена, игрок её поднимает
+--   phase 1: рукоятка поднята, игрок тянет затвор назад
+--   phase 2: затвор сзади, игрок толкает вперёд
+--   phase 3: затвор впереди, игрок опускает рукоятку
+-- ---------------------------------------------------------------------------
+local function boltPose(state, cfg, slideDistance)
+	local phase = state.phase
+	local p = BoltMachine.progress(state, cfg)
+
+	if phase == 0 then
+		return 90 * p, 0
+	elseif phase == 1 then
+		return 90, slideDistance * p
+	elseif phase == 2 then
+		return 90, slideDistance * (1 - p)
+	end
+	return 90 * (1 - p), 0 -- phase 3
+end
+
+-- ---------------------------------------------------------------------------
+-- Гильза вылетает из окна.
+-- ---------------------------------------------------------------------------
+function ViewModel:ejectCasing(camera, cfg)
+	self.casingIndex = self.casingIndex % CASING_COUNT + 1
+	local index = self.casingIndex
+	local casing = self.casings[index]
+	local data = self.casingData[index]
+
+	local origin = camera.CFrame * BASE_OFFSET * BOLT_PIVOT * CFrame.new(0.06, 0.02, 0.05)
+	data.pos = origin.Position
+	data.vel = camera.CFrame.RightVector * 3.2 + Vector3.new(0, 2.6, 0)
+	data.t = 0
+	data.active = true
+	casing.Transparency = 0
+	casing.CFrame = origin
+end
+
+function ViewModel:updateCasings(dt)
+	for i = 1, CASING_COUNT do
+		local data = self.casingData[i]
+		if data.active then
+			data.t = data.t + dt
+			if data.t > 0.9 then
+				data.active = false
+				self.casings[i].Transparency = 1
+				self.casings[i].CFrame = CFrame.new(0, -1000, 0)
+			else
+				data.vel = data.vel + Vector3.new(0, -22 * dt, 0)
+				data.pos = data.pos + data.vel * dt
+				self.casings[i].CFrame = CFrame.new(data.pos)
+					* CFrame.Angles(data.t * 9, data.t * 5, 0)
+			end
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Главный кадр. Все CFrame считаются здесь, один раз за RenderStepped.
+-- ---------------------------------------------------------------------------
+function ViewModel:update(camera, state, cfg, dt, grabbing)
+	-- Отдача: быстро вверх-назад, плавно возвращается.
+	if self.recoil > 0 then
+		self.recoil = math.max(0, self.recoil - dt * 6.5)
+	end
+
+	-- Рука плавно «перехватывает» затвор при захвате.
+	local handTarget = grabbing and 1 or 0
+	self.handBlend = self.handBlend + (handTarget - self.handBlend) * math.min(1, dt * 16)
+
+	local base = camera.CFrame * BASE_OFFSET
+
+	local kick = self.recoil * self.recoil
+	if kick > 0 then
+		base = base * CFrame.new(0, 0.02 * kick, 0.10 * kick)
+			* CFrame.Angles(math.rad(7) * kick, 0, 0)
+	end
+
+	-- Статичные детали винтовки.
+	for i = 1, #self.static do
+		local entry = self.static[i]
+		entry.part.CFrame = base * entry.offset
+	end
+
+	-- Затвор.
+	local angleDeg, slide = boltPose(state, cfg, cfg.BoltSlide)
+	local boltCF = base * BOLT_PIVOT
+		* CFrame.new(0, 0, slide)
+		* CFrame.Angles(0, 0, math.rad(angleDeg))
+
+	for i = 1, #self.boltParts do
+		local entry = self.boltParts[i]
+		entry.part.CFrame = boltCF * entry.offset
+	end
+
+	-- Рука: между прикладом и рукояткой затвора.
+	local restHand = base * CFrame.new(0, -0.19, 0.19) * CFrame.Angles(math.rad(18), 0, 0)
+	local grabHand = boltCF * self.handOffset
+	self.hand.CFrame = restHand:Lerp(grabHand, self.handBlend)
+
+	self:updateCasings(dt)
+end
+
+function ViewModel:setVisible(visible)
+	local transparency = visible and 0 or 1
+	for i = 1, #self.static do
+		self.static[i].part.Transparency = transparency
+	end
+	for i = 1, #self.boltParts do
+		self.boltParts[i].part.Transparency = transparency
+	end
+	self.hand.Transparency = transparency
+	if not visible then
+		for i = 1, CASING_COUNT do
+			self.casings[i].Transparency = 1
+			self.casingData[i].active = false
+		end
+	end
+end
+
+return ViewModel
+]]></ProtectedString>
+</Properties>
+</Item>
+</Item>
+</roblox>
