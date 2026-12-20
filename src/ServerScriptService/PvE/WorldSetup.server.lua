@@ -11,7 +11,27 @@
 local Workspace = game:GetService("Workspace")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local Config = require(ReplicatedStorage:WaitForChild("PvE"):WaitForChild("Config"))
+-- ---------------------------------------------------------------------------
+-- Поиск общего кода. Правильное место — папка PvE в ReplicatedStorage.
+-- Если модули вставлены россыпью прямо в ReplicatedStorage, прототип тоже
+-- заработает, но в Output придёт предупреждение: структура неправильная.
+-- ---------------------------------------------------------------------------
+local function findShared()
+	local folder = ReplicatedStorage:FindFirstChild("PvE") or ReplicatedStorage:WaitForChild("PvE", 5)
+	if folder then
+		return folder
+	end
+
+	if ReplicatedStorage:FindFirstChild("Config") and ReplicatedStorage:FindFirstChild("BoltMachine") then
+		warn("[PvE] Модули лежат в ReplicatedStorage без папки PvE. Работает, но правильно — папка PvE (docs/INSTALL.md, шаг 4).")
+		return ReplicatedStorage
+	end
+
+	error("[PvE] Общий код не найден: в ReplicatedStorage нет ни папки PvE, ни модулей Config/BoltMachine/Net. Смотри docs/INSTALL.md, шаг 4.", 0)
+end
+
+local shared = findShared()
+local Config = require(shared:WaitForChild("Config"))
 
 local WORLD_NAME = "PvE_World"
 

@@ -20,14 +20,43 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local PvE = ReplicatedStorage:WaitForChild("PvE")
-local Config = require(PvE:WaitForChild("Config"))
-local BoltMachine = require(PvE:WaitForChild("BoltMachine"))
-local Net = require(PvE:WaitForChild("Net"))
+-- ---------------------------------------------------------------------------
+-- Поиск общего кода. Правильное место — папка PvE в ReplicatedStorage.
+-- Если модули вставлены россыпью прямо в ReplicatedStorage, прототип тоже
+-- заработает, но в Output придёт предупреждение: структура неправильная.
+-- ---------------------------------------------------------------------------
+local function findShared()
+	local folder = ReplicatedStorage:FindFirstChild("PvE") or ReplicatedStorage:WaitForChild("PvE", 5)
+	if folder then
+		return folder
+	end
 
-local ViewModel = require(script.Parent:WaitForChild("ViewModel"))
-local Hud = require(script.Parent:WaitForChild("Hud"))
-local Impacts = require(script.Parent:WaitForChild("Impacts"))
+	if ReplicatedStorage:FindFirstChild("Config") and ReplicatedStorage:FindFirstChild("BoltMachine") then
+		warn("[PvE] Модули лежат в ReplicatedStorage без папки PvE. Работает, но правильно — папка PvE (docs/INSTALL.md, шаг 4).")
+		return ReplicatedStorage
+	end
+
+	error("[PvE] Общий код не найден: в ReplicatedStorage нет ни папки PvE, ни модулей Config/BoltMachine/Net. Смотри docs/INSTALL.md, шаг 4.", 0)
+end
+
+local shared = findShared()
+local Config = require(shared:WaitForChild("Config"))
+local BoltMachine = require(shared:WaitForChild("BoltMachine"))
+local Net = require(shared:WaitForChild("Net"))
+
+-- Модули клиента должны лежать в той же папке, что и ClientMain.
+local function sibling(name)
+	local item = script.Parent:WaitForChild(name, 5)
+	if not item then
+		error("[PvE] Рядом с ClientMain нет модуля " .. name ..
+			". ClientMain, ViewModel, Hud и Impacts должны лежать в одной папке (docs/INSTALL.md, шаг 4).", 0)
+	end
+	return item
+end
+
+local ViewModel = require(sibling("ViewModel"))
+local Hud = require(sibling("Hud"))
+local Impacts = require(sibling("Impacts"))
 
 local cfg = Config.Bolt
 
